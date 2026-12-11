@@ -1,17 +1,26 @@
 (() => {
   const panelId = 'trends-rising-keywords-panel';
-  if (document.getElementById(panelId)) return;
+  const version = chrome.runtime.getManifest().version;
+  const existingPanel = document.getElementById(panelId);
+  const existingVersion = existingPanel?.getAttribute('data-extension-version');
+  if (existingVersion?.localeCompare(version, 'en', { numeric: true }) >= 0) return;
+  existingPanel?.remove();
 
   const panel = document.createElement('aside');
   panel.id = panelId;
   panel.setAttribute('aria-labelledby', 'trends-rising-keywords-title');
+  panel.setAttribute('data-extension-version', version);
 
   const title = document.createElement('h2');
   title.id = 'trends-rising-keywords-title';
-  title.textContent = 'Rising keywords';
+  title.textContent = `Rising keywords · v${version}`;
 
   const status = document.createElement('p');
   status.setAttribute('role', 'status');
+  const details = document.createElement('pre');
+  details.className = 'trends-rising-keywords-errors';
+  details.hidden = true;
+  details.setAttribute('aria-label', 'Collection errors');
   const text = document.createElement('textarea');
   text.readOnly = true;
   text.spellcheck = false;
@@ -29,11 +38,20 @@
   copy.className = 'trends-rising-keywords-copy';
   copy.disabled = true;
   actions.append(retry, copy);
-  panel.append(title, status, text, actions);
+  panel.append(title, status, text, details, actions);
 
   let comparisonUrl;
   let request;
   let scheduled;
+  const logPrefix = `[Trends Rising Keywords v${version}]`;
+
+  function reportError(error, term, state = error.trendsState ?? describeRisingSearches()) {
+    const heading = `${error.name}${term ? ` (${term})` : ''}: ${error.message}`;
+    console.error(logPrefix, heading, state, error);
+    const lines = Object.entries(state).map(([key, value]) => `${key}: ${value ?? '—'}`);
+    details.textContent += `${details.textContent ? '\n\n' : ''}${heading}\n${lines.join('\n')}`;
+    details.hidden = false;
+  }
 
   function renderKeywords(keywords) {
     text.value = keywords.join('\n');
@@ -46,9 +64,10 @@
         if (controller.signal.aborted) return;
         renderKeywords(keywords);
         status.textContent = `Collecting Rising searches… ${keywords.length} found.`;
+      }, (error, term, state) => {
+        if (!controller.signal.aborted) reportError(error, term, state);
       });
       if (controller.signal.aborted) return;
-      if (result.error) throw new Error(result.error);
 
       renderKeywords(result.keywords);
       const count = result.keywords.length;
@@ -57,8 +76,10 @@
       status.textContent = result.missing.length
         ? `${countLabel}. Could not read ${result.missing.join(', ')}.`
         : count ? `${countLabel} from Rising searches.` : 'Google Trends returned no rising keywords.';
+      console.info(logPrefix, status.textContent);
     } catch (error) {
       if (controller.signal.aborted) return;
+      reportError(error);
       status.textContent = error.message;
       retry.hidden = false;
     }
@@ -70,9 +91,12 @@
     const controller = new AbortController();
     request = controller;
     text.value = '';
+    details.textContent = '';
+    details.hidden = true;
     copy.disabled = true;
     retry.hidden = true;
     status.textContent = 'Collecting Rising searches…';
+    console.info(logPrefix, status.textContent);
     scheduled = setTimeout(() => void collect(controller), delay);
   }
 
@@ -100,8 +124,9 @@
       if (text.value !== value) return;
       const count = value.split('\n').length;
       status.textContent = `Copied ${count} ${count === 1 ? 'keyword' : 'keywords'}.`;
-    } catch {
+    } catch (error) {
       if (text.value !== value) return;
+      console.error(logPrefix, 'Clipboard write failed.', error);
       text.focus();
       text.select();
       status.textContent = 'Keywords selected. Press Ctrl+C or ⌘C to copy.';

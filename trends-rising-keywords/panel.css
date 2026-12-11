@@ -59,6 +59,20 @@
   gap: 8px;
 }
 
+#trends-rising-keywords-panel .trends-rising-keywords-errors {
+  max-height: 120px;
+  margin: 0;
+  overflow: auto;
+  padding: 8px 10px;
+  border: 1px solid var(--trends-panel-border);
+  border-radius: 7px;
+  background: var(--trends-panel-input);
+  font: 12px/1.4 ui-monospace, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
 #trends-rising-keywords-panel button {
   padding: 7px 11px;
   background: var(--trends-panel-background);
@@ -78,7 +92,7 @@
   cursor: default;
 }
 
-#trends-rising-keywords-panel button[hidden] {
+#trends-rising-keywords-panel [hidden] {
   display: none;
 }
 

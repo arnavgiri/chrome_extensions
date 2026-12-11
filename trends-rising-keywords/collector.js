@@ -1,11 +1,39 @@
-async function collectRisingKeywords(signal, onKeywords) {
+const trendsChipSelector = '[aria-label="Select search query for commonly searched queries"] button[aria-label][aria-pressed]';
+const risingTableSelector = 'table[aria-label="Rising searches"]';
+const risingPaginationSelector = '[aria-live][aria-label^="Showing "]';
+
+function risingCollectionError(name, message) {
+  const error = new Error(message);
+  error.name = name;
+  return error;
+}
+
+function describeRisingSearches() {
+  const section = document.querySelector('#related-searches');
+  const table = section?.querySelector(risingTableSelector);
+  const pagination = table?.parentElement.parentElement.querySelector(risingPaginationSelector);
+  const termChips = [...(section?.querySelectorAll(trendsChipSelector) ?? [])];
+  const activeChip = termChips.find(chip => chip.getAttribute('aria-pressed') === 'true');
+  const bounds = section?.getBoundingClientRect();
+  return {
+    page: location.pathname,
+    readyState: document.readyState,
+    sectionFound: Boolean(section),
+    sectionInViewport: Boolean(bounds && bounds.bottom > 0 && bounds.top < window.innerHeight),
+    termChips: termChips.length,
+    selectedTerm: activeChip?.getAttribute('aria-label') ?? null,
+    tableFound: Boolean(table),
+    pagination: pagination?.getAttribute('aria-label') ?? null,
+    tableRows: table?.rows.length ?? 0,
+  };
+}
+
+async function collectRisingKeywords(signal, onKeywords, onError) {
   if (location.origin !== 'https://trends.google.com' || location.pathname !== '/explore') {
-    return { error: 'Open the new Google Trends Explore page first.' };
+    throw risingCollectionError('EXPLORE_REQUIRED', 'Open the new Google Trends Explore page first.');
   }
 
-  const chipSelector = '[aria-label="Select search query for commonly searched queries"] button[aria-label][aria-pressed]';
-
-  async function waitFor(read) {
+  async function waitFor(read, code, message) {
     const deadline = Date.now() + 15000;
     do {
       signal.throwIfAborted();
@@ -13,13 +41,10 @@ async function collectRisingKeywords(signal, onKeywords) {
       if (value) return value;
       await new Promise(resolve => setTimeout(resolve, 80));
     } while (Date.now() < deadline);
-    throw new Error('Google Trends did not finish loading the query rows.');
+    throw risingCollectionError(code, message);
   }
 
   function revealRelatedSearches(area) {
-    const { top, bottom } = area.getBoundingClientRect();
-    if (top < window.innerHeight && bottom > 0) return;
-
     const positions = [];
     for (let parent = area.parentElement; parent; parent = parent.parentElement) {
       positions.push({ element: parent, left: parent.scrollLeft, top: parent.scrollTop });
@@ -44,12 +69,12 @@ async function collectRisingKeywords(signal, onKeywords) {
   }
 
   function readPage(area) {
-    const table = area.querySelector('table[aria-label="Rising searches"]');
+    const table = area?.querySelector(risingTableSelector);
     if (!table) return null;
 
     const container = table.parentElement.parentElement;
-    const status = container.querySelector('[aria-live][aria-label^="Showing "]')?.getAttribute('aria-label');
-    const pagination = status?.match(/^Showing (\d+) to (\d+) of (\d+) rows?$/)
+    const status = container.querySelector(risingPaginationSelector)?.getAttribute('aria-label');
+    const pagination = status?.trim().match(/^Showing\s+(\d+)\s+to\s+(\d+)\s+of\s+(\d+)\s+rows?$/i)
       ?? container.innerText.match(/(\d+)\s*[–-]\s*(\d+)\s+of\s+(\d+)/);
     if (!pagination) return null;
 
@@ -69,12 +94,12 @@ async function collectRisingKeywords(signal, onKeywords) {
   async function changePage(readCurrentPage, page, direction, isExpected) {
     signal.throwIfAborted();
     const button = page.container.querySelector(`button[aria-label="Go to ${direction} page"]:enabled`);
-    if (!button) throw new Error('A query page was unavailable.');
+    if (!button) throw risingCollectionError('PAGE_CONTROL_MISSING', `The ${direction} Rising searches page button is unavailable.`);
     button.click();
     return waitFor(() => {
       const updated = readCurrentPage();
       return updated && isExpected(updated) && updated;
-    });
+    }, 'PAGE_TIMEOUT', `The ${direction} Rising searches page did not load.`);
   }
 
   async function collectTable(readCurrentPage, page, addRows) {
@@ -91,28 +116,35 @@ async function collectRisingKeywords(signal, onKeywords) {
       collected += page.rows.length;
     }
 
-    if (collected !== page.total) throw new Error('The total number of queries changed during collection.');
-  }
-
-  let area;
-  try {
-    area = await waitFor(() => document.querySelector('#related-searches'));
-  } catch {
-    signal.throwIfAborted();
-    if (document.querySelector('a[href*="accounts.google.com/ServiceLogin"]')) {
-      return { error: 'Sign in to Google Trends to collect Rising searches.' };
+    if (collected !== page.total) {
+      throw risingCollectionError('ROW_COUNT_CHANGED', `Read ${collected} query rows, but Google Trends reports ${page.total}.`);
     }
-    return { error: 'Associated searches did not load. Open a comparison and try again.' };
   }
 
-  const chips = () => [...area.querySelectorAll(chipSelector)];
+  const getSection = () => document.querySelector('#related-searches');
+  const chips = () => [...(getSection()?.querySelectorAll(trendsChipSelector) ?? [])];
   const selectedChip = () => chips().find(chip => chip.getAttribute('aria-pressed') === 'true');
-  const readyPage = () => (selectedChip() || !chips().length) && readPage(area);
-  const restoreScroll = readyPage() ? undefined : revealRelatedSearches(area);
+  const comparison = (new URLSearchParams(location.search).get('q') ?? '').includes(',');
+  const revealedSections = new WeakSet();
+  const restoreScroll = [];
   const findChip = term => chips().find(chip => chip.getAttribute('aria-label') === term);
   const keywords = new Set();
   const missing = [];
   let originalTerm;
+  const diagnostics = () => ({ ...describeRisingSearches(), sectionReveals: restoreScroll.length });
+
+  function readCurrentSection() {
+    const section = getSection();
+    const page = readPage(section);
+    if (page) return page;
+
+    // Explore can replace the entire section while resolving a comparison.
+    if (section && !revealedSections.has(section) && section.getBoundingClientRect().height > 0) {
+      revealedSections.add(section);
+      restoreScroll.push(revealRelatedSearches(section));
+    }
+    return null;
+  }
 
   function addRows(rows) {
     const previousCount = keywords.size;
@@ -122,10 +154,17 @@ async function collectRisingKeywords(signal, onKeywords) {
 
   try {
     try {
-      await waitFor(readyPage);
-    } catch {
+      await waitFor(() => {
+        const page = readCurrentSection();
+        return (selectedChip() || (!comparison && !chips().length)) && page;
+      }, 'RISING_TABLE_TIMEOUT', 'Google Trends did not finish loading the Rising searches table.');
+    } catch (error) {
       signal.throwIfAborted();
-      return { error: 'Rising searches did not load. Check that Associated searches is available, then retry.' };
+      if (getSection()) throw error;
+      if (document.querySelector('a[href*="accounts.google.com/ServiceLogin"]')) {
+        throw risingCollectionError('SIGN_IN_REQUIRED', 'Sign in to Google Trends to collect Rising searches.');
+      }
+      throw risingCollectionError('SECTION_MISSING', 'The Associated searches section did not appear.');
     }
 
     originalTerm = selectedChip()?.getAttribute('aria-label');
@@ -133,27 +172,32 @@ async function collectRisingKeywords(signal, onKeywords) {
     for (const term of terms.length ? terms : [null]) {
       signal.throwIfAborted();
       try {
-        const chip = term && findChip(term);
+        const chip = term && await waitFor(() => findChip(term), 'TERM_CONTROL_MISSING', `The search term selector for ${term} did not appear.`);
         if (chip?.getAttribute('aria-pressed') === 'false') {
           chip.click();
           await new Promise(resolve => setTimeout(resolve, 80));
         }
         const readCurrentPage = () => {
+          const page = readCurrentSection();
           if (term && findChip(term)?.getAttribute('aria-pressed') !== 'true') return null;
-          return readPage(area);
+          return page;
         };
-        const firstPage = await waitFor(readCurrentPage);
+        const firstPage = await waitFor(readCurrentPage, 'TERM_TABLE_TIMEOUT', 'The Rising searches rows for this search did not load.');
         await collectTable(readCurrentPage, firstPage, addRows);
-      } catch {
+      } catch (error) {
         signal.throwIfAborted();
         missing.push(term ?? 'the current search');
+        onError(error, term, diagnostics());
       }
     }
+  } catch (error) {
+    if (!signal.aborted) error.trendsState = diagnostics();
+    throw error;
   } finally {
     if (!signal.aborted) {
       const originalChip = originalTerm && findChip(originalTerm);
       if (originalChip?.getAttribute('aria-pressed') === 'false') originalChip.click();
-      restoreScroll?.();
+      for (const restore of restoreScroll.reverse()) restore();
     }
   }
 
