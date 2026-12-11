@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "Trends Rising Keywords",
+  "version": "1.2.0",
+  "description": "Automatically collect rising queries in a fixed panel on Google Trends Explore.",
+  "content_scripts": [
+    {
+      "matches": ["https://trends.google.com/*"],
+      "css": ["panel.css"],
+      "js": ["collector.js", "panel.js"],
+      "run_at": "document_end"
+    }
+  ]
+}
